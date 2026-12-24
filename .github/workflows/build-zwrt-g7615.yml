@@ -1,10 +1,10 @@
 name: Build ZWRT - ZTE G7615 V1 (Syzygy)
 
 # 目标：ZTE ZXHN G7615（V1，ZX279132 + Syzygy U-Boot 2025.01-m6.16 双 UBI）
-# 底座：a73ee058（2026-12-23 14:34，含上游 12-23 合并的修复；不含 12-24 新提交 693c4db 的超频）
-# 内容：ZMesh（设备默认包保留）
-# 命名：界面版本显示 ZWRT R<yy.mm.dd>，文件 ZWRT-R<yy.mm.dd>_G7615-squashfs-sysupgrade.bin + -initramfs.itb
-# 回退：ZWRT_REF 改回 44bd6145ddebf6e445fcff20ab23efc170bd88e0
+# 底座：693c4db（HEAD，含 12-23 修复 + zx279132 wired bring-up 补丁 + zx279133 超频提交）
+# 内容：ZMesh + Tailscale（中文面板）+ Lucky + ZTE IPTV；不含 luci-app-zte-oc（仅 ZX279133）
+# 命名：界面 ZWRT R<yy.mm.dd>，文件 ZWRT-R<yy.mm.dd>_G7615-squashfs-sysupgrade.bin + -initramfs.itb
+# 回退：ZWRT_REF 改回 a73ee058 或 44bd6145
 on:
   workflow_dispatch:
     inputs:
@@ -13,9 +13,9 @@ on:
         required: true
         default: fxfall/ZWRT
       zwrt_ref:
-        description: "分支 / tag / commit（默认 a73ee058；已验证回退基线 44bd6145）"
+        description: "分支 / tag / commit（默认 693c4db；稳定回退 a73ee058 / 44bd6145）"
         required: true
-        default: a73ee058fc781bc52e2872eb00ca7b637c405c75
+        default: 693c4db2e09a88642a373d216be51070b11551af
       jobs:
         description: "编译并发数（标准 runner 建议 4）"
         required: true
@@ -30,8 +30,10 @@ on:
 env:
   TZ: Asia/Shanghai
   ZWRT_REPO: ${{ inputs.zwrt_repo || 'fxfall/ZWRT' }}
-  ZWRT_REF: ${{ inputs.zwrt_ref || 'a73ee058fc781bc52e2872eb00ca7b637c405c75' }}
+  ZWRT_REF: ${{ inputs.zwrt_ref || '693c4db2e09a88642a373d216be51070b11551af' }}
   JOBS: ${{ inputs.jobs || '4' }}
+  TAILSCALE_LUCI_REPO: https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
+  LUCKY_REPO: https://github.com/gdy666/luci-app-lucky
 
 permissions:
   contents: write
@@ -92,11 +94,29 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: 放入第三方插件（Tailscale 面板 + Lucky）
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth 1 "$TAILSCALE_LUCI_REPO" /tmp/lat
+          cp -r /tmp/lat/luci-app-tailscale-community zwrt/package/
+          cd zwrt/package/luci-app-tailscale-community/po
+          for l in zh_Hans zh_Hant; do
+            if [ -f "$l/community.po" ]; then
+              cp "$l/community.po" "$l/tailscale.po"
+              cp "$l/community.po" "$l/tailscale-community.po"
+            fi
+          done
+          test -f zh_Hans/tailscale.po || { echo "::error::zh_Hans/tailscale.po 缺失"; exit 1; }
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth 1 "$LUCKY_REPO" /tmp/lk
+          cp -r /tmp/lk/luci-app-lucky zwrt/package/
+          cp -r /tmp/lk/lucky zwrt/package/
+          test -d zwrt/package/luci-app-lucky/po/zh_Hans || { echo "::error::lucky zh_Hans 缺失"; exit 1; }
+
       - name: 注入版本号 + 生成并校验 .config
         run: |
           cd zwrt
           sed -i "s|,25.12-SNAPSHOT)|,${ZWRT_VER})|" include/version.mk
-          grep -nE '^VERSION_(NUMBER|DIST):' include/version.mk
           grep -q ",${ZWRT_VER})" include/version.mk || { echo "::error::VERSION_NUMBER 注入失败"; exit 1; }
           cp "$GITHUB_WORKSPACE/configs/zwrt-g7615.defconfig" .config
           make defconfig
@@ -105,11 +125,21 @@ jobs:
             echo "::error::设备 profile zte_g7615 未生效"; exit 1; }
           grep -q '^CONFIG_PACKAGE_kmod-mt7915e=y' .config || {
             echo "::error::G7615 的 Wi-Fi 包 kmod-mt7915e 未生效"; exit 1; }
-          grep -E '^CONFIG_(PACKAGE_(zmeshd|zmeshd-ir|zmesh-ctl|luci-app-zmesh|luci-i18n-zmesh-zh-cn)|ZMESH_(BUILD_FULL|ENABLE_DLOPEN))=' .config
           for s in CONFIG_PACKAGE_zmeshd CONFIG_PACKAGE_zmeshd-ir CONFIG_PACKAGE_zmesh-ctl \
                    CONFIG_PACKAGE_luci-app-zmesh CONFIG_PACKAGE_luci-i18n-zmesh-zh-cn \
-                   CONFIG_ZMESH_BUILD_FULL CONFIG_ZMESH_ENABLE_DLOPEN; do
-            grep -q "^$s=y" .config || { echo "::error::ZMesh 符号 $s 未生效"; exit 1; }
+                   CONFIG_ZMESH_BUILD_FULL CONFIG_ZMESH_ENABLE_DLOPEN \
+                   CONFIG_PACKAGE_tailscale CONFIG_PACKAGE_luci-app-tailscale-community \
+                   CONFIG_PACKAGE_lucky CONFIG_PACKAGE_luci-app-lucky \
+                   CONFIG_PACKAGE_luci-app-zte-iptv; do
+            if grep -q "^$s=y" .config; then echo "OK   $s"; else echo "MISS $s"; fi
+          done
+          for s in CONFIG_PACKAGE_zmeshd CONFIG_PACKAGE_zmeshd-ir CONFIG_PACKAGE_zmesh-ctl \
+                   CONFIG_PACKAGE_luci-app-zmesh CONFIG_PACKAGE_luci-i18n-zmesh-zh-cn \
+                   CONFIG_ZMESH_BUILD_FULL CONFIG_ZMESH_ENABLE_DLOPEN \
+                   CONFIG_PACKAGE_tailscale CONFIG_PACKAGE_luci-app-tailscale-community \
+                   CONFIG_PACKAGE_lucky CONFIG_PACKAGE_luci-app-lucky \
+                   CONFIG_PACKAGE_luci-app-zte-iptv; do
+            grep -q "^$s=y" .config || { echo "::error::符号 $s 未生效"; exit 1; }
           done
 
       - name: 预下载源码包
@@ -123,7 +153,7 @@ jobs:
           cd zwrt
           make -j"$JOBS" V=s
 
-      - name: 汇总并重命名固件（ZWRT-R<yy.mm.dd>_G7615-squashfs-sysupgrade.bin + -initramfs.itb）
+      - name: 汇总并重命名固件（含 initramfs）
         run: |
           cd zwrt
           mkdir -p out
@@ -143,7 +173,7 @@ jobs:
         run: |
           cd zwrt/out
           rm -f SHA256SUMS.txt
-          sha256sum *.bin *.itb > SHA256SUMS.txt 2>/dev/null || sha256sum * > SHA256SUMS.txt 2>/dev/null || true
+          sha256sum *.bin *.itb > SHA256SUMS.txt 2>/dev/null || true
           cat SHA256SUMS.txt
 
       - name: 上传 Artifacts
@@ -154,41 +184,39 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: 生成 Release 说明（含最近提交）
+      - name: 生成 Release 说明
         run: |
           cd zwrt
           {
             echo "ZWRT $ZWRT_REF @ $ZWRT_SHA"
             echo "固件版本：ZWRT $ZWRT_VER"
             echo ""
-            echo "> **本版未实机验证（预发布）**：此前 44bd614 基线的 G7615 镜像刷入后不启动。"
-            echo "> 本版换了底座（a73ee058），必须先用附带的 initramfs 在 U-Boot 里 RAM 启动验证（不写 flash）。"
+            echo "> **未实机验证（预发布）**：同仓历史版本曾刷入不启动，本版必须先用 initramfs 在 U-Boot 里 RAM 启动验证。"
             echo ""
             echo "设备：ZTE ZXHN G7615（V1，ZX279132，Syzygy U-Boot 双 UBI）"
             echo "构建：GitHub Actions run #${{ github.run_number }}，$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo ""
-            echo "## 相对上一版的差异（底座 44bd614 → a73ee058）"
+            echo "## 本版包含"
             echo ""
-            echo "- zte: zx279132：解 PCIe0 Gen2、MPS=256B，MT7916 1-HIF 速率保护"
-            echo "- mt76：修 reset 后 TX 卡死、注销时的竞争条件"
-            echo "- zmesh：修 TP-Link TPDS 周期性断连、802.11r / 5GHz / 未改动 profile 相关问题"
-            echo "- zte, zmesh：reload_config 时能重新拉起被关掉的服务"
+            echo "- **ZMesh**：Web「网络 - ZMesh」"
+            echo "- **Tailscale**：Web「VPN - Tailscale」，已补 zh_Hans → 中文面板"
+            echo "- **Lucky**：Web「服務 - Lucky」（gdy666 第三方包，arm64 预编译）"
+            echo "- **ZTE IPTV**：luci-app-zte-iptv + omcproxy + msd"
+            echo "- 不含 luci-app-zte-oc（仅 ZX279133 适用）"
             echo ""
             echo "## 本次编译对应的最近提交"
             echo ""
-            git log --pretty='- `%h` %s（%an, %ad）' --date=short -n 15
+            git log --pretty='- `%h` %s（%an, %ad）' --date=short -n 10
             echo ""
-            echo "## 刷机前置条件（重要）"
+            echo "## 刷机前置"
             echo ""
-            echo "- 本包是 **Syzygy 双 UBI** 镜像（12 MiB FIT kernel + 104 MiB rootfs UBI + 125 MiB rootfs_data UBI）。"
-            echo "- 机器必须已刷入 **Syzygy U-Boot 2025.01-m6.16**。"
-            echo "- 先用 U-Boot 加载本包附带的 initramfs `.itb` 进 RAM 系统，确认网卡/PON 正常，再刷 sysupgrade.bin。"
+            echo "- 已刷 Syzygy U-Boot 2025.01-m6.16；镜像：12 MiB FIT kernel + 104 MiB rootfs UBI + 125 MiB rootfs_data。"
+            echo "- 先 U-Boot 加载 initramfs `.itb` 进 RAM，确认能起/网口/PON 正常，再 sysupgrade。"
             echo '- 刷前备份 `env` / `kernel` / `rootfs` / `rootfs_data`，全程不断电。'
-            echo '- 校验：`sha256sum -c SHA256SUMS.txt`'
           } > "$GITHUB_WORKSPACE/release-body.md"
           head -40 "$GITHUB_WORKSPACE/release-body.md"
 
-      - name: 发布 Release（自动附固件与 sha256）
+      - name: 发布 Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: g7615-${{ env.BUILD_DATE }}-${{ env.ZWRT_SHA }}-r${{ github.run_number }}
