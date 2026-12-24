@@ -2,7 +2,8 @@ name: Build ZWRT - ZTE G7615 V1 (Syzygy)
 
 # 目标：ZTE ZXHN G7615（V1，ZX279132 + Syzygy U-Boot 2025.01-m6.16 双 UBI）
 # 底座：693c4db（HEAD，含 12-23 修复 + zx279132 wired bring-up 补丁 + zx279133 超频提交）
-# 内容：ZMesh + Tailscale（中文面板）+ Lucky + ZTE IPTV；不含 luci-app-zte-oc（仅 ZX279133）
+# 内容：ZMesh + Tailscale（中文面板）+ Lucky + ZTE IPTV；不含超频面板、不含集客 AC
+# 网络：LAN 保持设备默认 192.168.1.1；首次启动自动补齐 wan / wan6 / tailscale
 # 命名：界面 ZWRT R<yy.mm.dd>，文件 ZWRT-R<yy.mm.dd>_G7615-squashfs-sysupgrade.bin + -initramfs.itb
 # 回退：ZWRT_REF 改回 a73ee058 或 44bd6145
 on:
@@ -58,7 +59,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get -y install build-essential clang flex bison g++ gawk \
-            gcc-multilib g++-multilib libncurses-dev libssl-dev \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
             python3 python3-setuptools python3-dev rsync swig unzip \
             zlib1g-dev file wget ccache subversion
 
@@ -93,6 +94,64 @@ jobs:
           cat feeds.conf
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
+      - name: 生成 wan / wan6 / tailscale 接口（首次启动）
+        run: |
+          cd zwrt
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/98-net-ifaces <<'UCI'
+          #!/bin/sh
+          # 首次启动补齐 WAN 侧接口；LAN 地址、拨号方式、DNS、无线全部保持设备默认
+          [ -f /etc/config/network ] || exit 0
+
+          if [ -z "$(uci -q get network.wan)" ]; then
+              cand=""
+              dflt=""
+              for c in $(ls /sys/class/net 2>/dev/null); do
+                  case "$c" in
+                      lo|br-lan|lan*|tailscale*|wlan*|phy*|sit*|ip6*|teql*|bond*) continue ;;
+                  esac
+                  case "$c" in
+                      veip*|pon*|wwan*) cand="$c"; break ;;
+                  esac
+                  [ -z "$dflt" ] && dflt="$c"
+              done
+              [ -z "$cand" ] && cand="$dflt"
+              echo "[98-net-ifaces] WAN 网卡探测结果：${cand:-未找到}"
+
+              uci -q set network.wan=interface
+              uci -q set network.wan.proto='dhcp'
+              [ -n "$cand" ] && uci -q set network.wan.device="$cand"
+
+              uci -q set network.wan6=interface
+              uci -q set network.wan6.proto='dhcpv6'
+              uci -q set network.wan6.reqaddress='try'
+              uci -q set network.wan6.reqprefix='auto'
+              [ -n "$cand" ] && uci -q set network.wan6.device="$cand"
+
+              uci -q commit network
+          fi
+
+          if [ -z "$(uci -q get network.tailscale)" ]; then
+              uci -q set network.tailscale=interface
+              uci -q set network.tailscale.proto='none'
+              uci -q set network.tailscale.device='tailscale0'
+              uci -q set network.tailscale.auto='1'
+              uci -q commit network
+          fi
+
+          if uci -q get firewall.wan >/dev/null; then
+              for n in wan wan6 tailscale; do
+                  uci -q del_list firewall.wan.network="$n"
+                  uci -q add_list firewall.wan.network="$n"
+              done
+              uci -q commit firewall
+          fi
+
+          exit 0
+          UCI
+          chmod 755 files/etc/uci-defaults/98-net-ifaces
+          sh -n files/etc/uci-defaults/98-net-ifaces && echo "shell syntax ok"
 
       - name: 放入第三方插件（Tailscale 面板 + Lucky）
         run: |
@@ -129,8 +188,10 @@ jobs:
                    CONFIG_PACKAGE_luci-app-zmesh CONFIG_PACKAGE_luci-i18n-zmesh-zh-cn \
                    CONFIG_ZMESH_BUILD_FULL CONFIG_ZMESH_ENABLE_DLOPEN \
                    CONFIG_PACKAGE_tailscale CONFIG_PACKAGE_luci-app-tailscale-community \
+                   CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn \
                    CONFIG_PACKAGE_lucky CONFIG_PACKAGE_luci-app-lucky \
-                   CONFIG_PACKAGE_luci-app-zte-iptv; do
+                   CONFIG_PACKAGE_luci-app-zte-iptv \
+                   CONFIG_PACKAGE_luci-compat CONFIG_PACKAGE_luci-lua-runtime; do
             if grep -q "^$s=y" .config; then echo "OK   $s"; else echo "MISS $s"; fi
           done
           for s in CONFIG_PACKAGE_zmeshd CONFIG_PACKAGE_zmeshd-ir CONFIG_PACKAGE_zmesh-ctl \
@@ -138,7 +199,8 @@ jobs:
                    CONFIG_ZMESH_BUILD_FULL CONFIG_ZMESH_ENABLE_DLOPEN \
                    CONFIG_PACKAGE_tailscale CONFIG_PACKAGE_luci-app-tailscale-community \
                    CONFIG_PACKAGE_lucky CONFIG_PACKAGE_luci-app-lucky \
-                   CONFIG_PACKAGE_luci-app-zte-iptv; do
+                   CONFIG_PACKAGE_luci-app-zte-iptv \
+                   CONFIG_PACKAGE_luci-compat CONFIG_PACKAGE_luci-lua-runtime; do
             grep -q "^$s=y" .config || { echo "::error::符号 $s 未生效"; exit 1; }
           done
 
@@ -191,7 +253,7 @@ jobs:
             echo "ZWRT $ZWRT_REF @ $ZWRT_SHA"
             echo "固件版本：ZWRT $ZWRT_VER"
             echo ""
-            echo "> **未实机验证（预发布）**：同仓历史版本曾刷入不启动，本版必须先用 initramfs 在 U-Boot 里 RAM 启动验证。"
+            echo "> **未实机验证（预发布）**：建议先用 initramfs 在 U-Boot 里 RAM 启动验证再刷。"
             echo ""
             echo "设备：ZTE ZXHN G7615（V1，ZX279132，Syzygy U-Boot 双 UBI）"
             echo "构建：GitHub Actions run #${{ github.run_number }}，$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -200,21 +262,27 @@ jobs:
             echo ""
             echo "- **ZMesh**：Web「网络 - ZMesh」"
             echo "- **Tailscale**：Web「VPN - Tailscale」，已补 zh_Hans → 中文面板"
-            echo "- **Lucky**：Web「服務 - Lucky」（gdy666 第三方包，arm64 预编译）"
+            echo "- **Lucky**：Web「服務 - Lucky」（arm64 预编译）"
             echo "- **ZTE IPTV**：luci-app-zte-iptv + omcproxy + msd"
-            echo "- 不含 luci-app-zte-oc（仅 ZX279133 适用）"
+            echo "- 不含 luci-app-zte-oc（仅 ZX279133）、不含集客 AC"
+            echo ""
+            echo "## 网络"
+            echo ""
+            echo "- LAN 保持设备默认 192.168.1.1/24（本版不改地址）"
+            echo "- 首次启动自动补齐 wan（DHCP，网卡自动探测）、wan6（DHCPv6）、tailscale（tailscale0）"
+            echo "- 三个 wan 侧接口均归入 firewall 的 wan 区"
             echo ""
             echo "## 本次编译对应的最近提交"
             echo ""
-            git log --pretty='- `%h` %s（%an, %ad）' --date=short -n 10
+            git log --pretty='- %h %s（%an, %ad）' --date=short -n 10
             echo ""
             echo "## 刷机前置"
             echo ""
-            echo "- 已刷 Syzygy U-Boot 2025.01-m6.16；镜像：12 MiB FIT kernel + 104 MiB rootfs UBI + 125 MiB rootfs_data。"
-            echo "- 先 U-Boot 加载 initramfs `.itb` 进 RAM，确认能起/网口/PON 正常，再 sysupgrade。"
-            echo '- 刷前备份 `env` / `kernel` / `rootfs` / `rootfs_data`，全程不断电。'
+            echo "- 已刷 Syzygy U-Boot 2025.01-m6.16；镜像：12 MiB FIT kernel + 104 MiB rootfs UBI + 125 MiB rootfs_data"
+            echo "- 先 U-Boot 加载 initramfs .itb 进 RAM，确认能起/网口/PON 正常，再 sysupgrade"
+            echo "- 刷前备份 env / kernel / rootfs / rootfs_data，全程不断电"
           } > "$GITHUB_WORKSPACE/release-body.md"
-          head -40 "$GITHUB_WORKSPACE/release-body.md"
+          head -50 "$GITHUB_WORKSPACE/release-body.md"
 
       - name: 发布 Release
         uses: softprops/action-gh-release@v2
